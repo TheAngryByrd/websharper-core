@@ -8,11 +8,17 @@
     <FSharpTool>true</FSharpTool>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="BundleResourceOverlayTests.fs" />
+    <Compile Include="CheckedAssemblyTests.fs" />
+    <Compile Include="RawBodyCacheTests.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
     <None Include="paket.references" />
   </ItemGroup>
   <ItemGroup>
+    <Reference Include="..\..\build\$(Configuration)\FSharp\net10.0\FSharp.Compiler.Service.dll" />
+    <Reference Include="..\..\build\$(Configuration)\FSharp\net10.0\WebSharper.Core.dll" />
+    <Reference Include="..\..\build\$(Configuration)\FSharp\net10.0\WebSharper.Core.JavaScript.dll" />
     <Reference Include="..\..\build\$(Configuration)\FSharp\net10.0\WebSharper.Compiler.dll" />
     <Reference Include="..\..\build\$(Configuration)\FSharp\net10.0\WebSharper.Compiler.FSharp.dll" />
     <Reference Include="..\..\build\$(Configuration)\FSharp\net10.0\wsfsc.dll" />

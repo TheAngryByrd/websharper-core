@@ -1,0 +1,1 @@
+globalThis.requiredScript = "required-script";

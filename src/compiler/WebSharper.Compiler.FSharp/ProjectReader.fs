@@ -37,6 +37,13 @@ module QR = WebSharper.Compiler.QuotationReader
 type FSIFD = FSharpImplementationFileDeclaration
 type FSMFV = FSharpMemberOrFunctionOrValue
 
+type CheckedAssembly =
+    {
+        AssemblySignature: FSharpAssemblySignature
+        AssemblyContents: FSharpAssemblyContents
+        ReferencedAssemblies: FSharpAssembly list
+    }
+
 type private StartupCode = 
     {
         TypeDefinition : TypeDefinition
@@ -272,7 +279,7 @@ let private transformInitAction (sc: Lazy<StartupCode>) (comp: Compilation) (sr:
 
 let private nrInline = N.Inline false
 
-let rec private transformClass (sc: Lazy<StartupCode>) (comp: Compilation) (ac: ArgCurrying.ResolveFuncArgs) (sr: CodeReader.SymbolReader) (classAnnots: Dictionary<FSharpEntity, TypeDefinition * A.TypeAnnotation>) (lookupTypeDefinition: TypeDefinition -> FSharpEntity option) (isInterface: TypeDefinition -> bool) isNotWSInterface (recMembers: Dictionary<FSMFV, Id * FSharpExpr>) (cls: FSharpEntity) (members: IList<SourceMemberOrEntity>) =
+let rec private transformClass (sc: Lazy<StartupCode>) (comp: Compilation) (ac: ArgCurrying.ResolveFuncArgs) (sr: CodeReader.SymbolReader) (observeRawBody: (RawBodyCache.BodyKey option -> CodeReader.Environment -> FSharpExpr -> Expression) option) (classAnnots: Dictionary<FSharpEntity, TypeDefinition * A.TypeAnnotation>) (lookupTypeDefinition: TypeDefinition -> FSharpEntity option) (isInterface: TypeDefinition -> bool) isNotWSInterface (recMembers: Dictionary<FSMFV, Id * FSharpExpr>) (cls: FSharpEntity) (members: IList<SourceMemberOrEntity>) =
     let thisDef, annot = classAnnots.[cls]
 
     if isResourceType sr cls then
@@ -724,7 +731,18 @@ let rec private transformClass (sc: Lazy<StartupCode>) (comp: Compilation) (ac: 
 
                         let env = CodeReader.Environment.New (argsAndVars, isCtor, tparams, comp, sr, recMembers)  
                         let res =
-                            let b = CodeReader.transformExpression env expr 
+                            let b =
+                                match observeRawBody with
+                                | None -> CodeReader.transformExpression env expr
+                                | Some observe ->
+                                    let bodyKey =
+                                        match memdef with
+                                        | Member.Method (false, method)
+                                            when not isInline && kind = A.MemberKind.JavaScript
+                                                 && not (List.isEmpty args && meth.IsModuleValueOrMember) ->
+                                            Some ({ DeclaringType = def; Method = method } : RawBodyCache.BodyKey)
+                                        | _ -> None
+                                    observe bodyKey env expr
                             match env.RecMemberUsed with
                             | Some (i, expr) ->
                                 let env = CodeReader.Environment.New ([], false, [], comp, sr, recMembers)  
@@ -1018,11 +1036,11 @@ let rec private transformClass (sc: Lazy<StartupCode>) (comp: Compilation) (ac: 
                 | Member.Constructor cdef -> comp.AddQuotedConstArgMethod(thisDef, cdef, jsArgs)
                 | _ -> error "JavaScript attribute on parameter is only allowed on methods and constructors"
         | SourceEntity (ent, nmembers) ->
-            transformClass sc comp ac sr classAnnots lookupTypeDefinition isInterface false recMembers ent nmembers |> Option.iter comp.AddClass
+            transformClass sc comp ac sr observeRawBody classAnnots lookupTypeDefinition isInterface false recMembers ent nmembers |> Option.iter comp.AddClass
         | SourceInterface (i, nmembers) ->
             let intf, isNotWSInterface = transformInterface sr classAnnots i 
             intf |> Option.iter comp.AddInterface
-            transformClass sc comp ac sr classAnnots lookupTypeDefinition isInterface isNotWSInterface recMembers i nmembers |> Option.iter comp.AddClass
+            transformClass sc comp ac sr observeRawBody classAnnots lookupTypeDefinition isInterface isNotWSInterface recMembers i nmembers |> Option.iter comp.AddClass
         | InitAction expr ->
             transformInitAction sc comp sr annot recMembers expr    
 
@@ -1422,13 +1440,28 @@ let rec private transformClass (sc: Lazy<StartupCode>) (comp: Compilation) (ac: 
         }
     )
 
-let transformAssembly (logger: LoggerBase) (comp : Compilation) assemblyName (config: WsConfig) (checkResults: FSharpCheckProjectResults) =   
+let private transformCheckedAssemblyCore (logger: LoggerBase) (comp : Compilation) assemblyName (config: WsConfig) (checkedAssembly: CheckedAssembly) (observer: (string -> System.TimeSpan -> unit) option) (cache: RawBodyCache.Attempt option) =
+    let measure stage filePath action =
+        match observer with
+        | None -> action()
+        | Some observe ->
+            let timer = System.Diagnostics.Stopwatch.StartNew()
+            let result =
+                try action()
+                finally timer.Stop()
+            let name =
+                match filePath with
+                | Some path -> stage + ":" + path
+                | None -> stage
+            observe name timer.Elapsed
+            result
+
     comp.AssemblyName <- assemblyName
     comp.ProxyTargetName <- config.ProxyTargetName
     let sr = CodeReader.SymbolReader(comp)    
     
     let mutable asmAnnot =
-        sr.AttributeReader.GetAssemblyAnnot(checkResults.AssemblySignature.Attributes)
+        sr.AttributeReader.GetAssemblyAnnot(checkedAssembly.AssemblySignature.Attributes)
 
     match config.JavaScriptScope with
     | JSDefault -> ()
@@ -1476,8 +1509,8 @@ let transformAssembly (logger: LoggerBase) (comp : Compilation) assemblyName (co
     let lookupAssembly =
         lazy
         Map [
-            yield assemblyName, checkResults.AssemblySignature
-            for r in checkResults.ProjectContext.GetReferencedAssemblies() do
+                yield assemblyName, checkedAssembly.AssemblySignature
+                for r in checkedAssembly.ReferencedAssemblies do
                 yield r.SimpleName, r.Contents 
         ]
 
@@ -1710,16 +1743,79 @@ let transformAssembly (logger: LoggerBase) (comp : Compilation) assemblyName (co
 
     let argCurrying = ArgCurrying.ResolveFuncArgs(comp)
 
-    checkResults.AssemblyContents.ImplementationFiles
-    |> List.sortByDescending (fun f -> List.isEmpty f.Declarations)
-    |> List.distinctBy (fun f -> f.FileName)
-    |> Seq.iter (fun file ->
-        if List.isEmpty file.Declarations then () else
+    measure "declarations" None (fun () ->
+        checkedAssembly.AssemblyContents.ImplementationFiles
+        |> List.map (fun file -> file.FileName, file.Declarations)
+        |> List.sortByDescending (fun (_, declarations) -> List.isEmpty declarations)
+        |> List.distinctBy fst
+    )
+    |> Seq.iter (fun (_, declarations) ->
+        if List.isEmpty declarations then () else
         let filePath =
-            match file.Declarations.Head with
+            match declarations.Head with
             | FSIFD.Entity (a, _) -> a.DeclarationLocation.FileName
             | FSIFD.MemberOrFunctionOrValue (_, _, c) -> c.Range.FileName
             | FSIFD.InitAction a -> a.Range.FileName
+        let rawBodyTimings = observer |> Option.map (fun _ -> Dictionary<string, System.TimeSpan>())
+        let observeRawBody =
+            if Option.isNone observer && Option.isNone cache then None else
+            Some (fun bodyKey (env: CodeReader.Environment) (expr: FSharpExpr) ->
+                    let recordTiming category elapsed =
+                        match rawBodyTimings with
+                        | Some timings ->
+                            let previous =
+                                match timings.TryGetValue category with
+                                | true, value -> value
+                                | false, _ -> System.TimeSpan.Zero
+                            timings[category] <- previous + elapsed
+                        | None -> ()
+                    let parameters = if Option.isNone cache then [] else env.ScopeIds |> List.map (fun (_, id, _) -> id)
+                    let sourcePath =
+                        if Option.isNone cache then "" else
+                            let path = expr.Range.FileName
+                            if System.IO.Path.IsPathRooted path then path
+                            else System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath config.ProjectFile), path)
+                    let replay =
+                        match cache, bodyKey with
+                        | Some attempt, Some key ->
+                            let timer = System.Diagnostics.Stopwatch.StartNew()
+                            let result = attempt.TryReplay(sourcePath, key, parameters)
+                            timer.Stop()
+                            recordTiming "raw-body.cache-replay" timer.Elapsed
+                            result
+                        | _ -> None
+                    match replay with
+                    | Some body -> body
+                    | None ->
+                        let mutable observedEffects = false
+                        let mutable completed = false
+                        let timer = System.Diagnostics.Stopwatch.StartNew()
+                        try
+                            let body =
+                                env.SymbolReader.ObserveBodyEffects(
+                                    (fun _ -> observedEffects <- true),
+                                    (fun () -> CodeReader.transformExpression env expr))
+                            timer.Stop()
+                            completed <- true
+                            match cache, bodyKey with
+                            | Some attempt, Some key when not observedEffects && env.FreeVars.Count = 0
+                                                          && Option.isNone env.RecMemberUsed && Option.isNone env.This ->
+                                let captureTimer = System.Diagnostics.Stopwatch.StartNew()
+                                attempt.Capture(sourcePath, key, parameters, body) |> ignore
+                                captureTimer.Stop()
+                                recordTiming "raw-body.cache-capture" captureTimer.Elapsed
+                            | Some attempt, _ -> attempt.Reject()
+                            | _ -> ()
+                            body
+                        finally
+                            timer.Stop()
+                            let category =
+                                if completed && Option.isSome bodyKey && not observedEffects then
+                                    "raw-body.static-no-observed-effects"
+                                else
+                                    "raw-body.effects-or-other"
+                            recordTiming category timer.Elapsed
+            )
         let sc =
             lazy
             let name = "$StartupCode_" + System.IO.Path.GetFileNameWithoutExtension filePath
@@ -1737,142 +1833,176 @@ let transformAssembly (logger: LoggerBase) (comp : Compilation) assemblyName (co
             }
 
         let rootTypeAnnot = rootTypeAnnot |> annotForTypeOrFile (System.IO.Path.GetFileName filePath)
-        let topLevelTypes = ResizeArray<SourceMemberOrEntity>()
-        let types = Dictionary<FSharpEntity, ResizeArray<SourceMemberOrEntity>>()
-        let recMembers = Dictionary<FSMFV, Id * FSharpExpr>()
-        let rec getTypesWithMembers (parentMembers: ResizeArray<_>) d =
-            match d with
-            | FSIFD.Entity (a, b) ->
-                if not a.IsFSharpAbbreviation then
-                    if a.IsInterface then
-                        let ms = ResizeArray()
-                        parentMembers.Add (SourceInterface (a, ms))
-                        try
-                            types.Add (a, ms)
-                        with _ ->
-                            comp.AddError(Some (CodeReader.getRange a.DeclarationLocation), SourceError "Duplicate type definition")
-                        //b |> List.iter (getTypesWithMembers ms)
-                    elif isILClass a then 
-                        let ms = ResizeArray()
-                        parentMembers.Add (SourceEntity (a, ms))
-                        try
-                            types.Add (a, ms)
-                        with _ ->
-                            comp.AddError(Some (CodeReader.getRange a.DeclarationLocation), SourceError "Duplicate type definition")
-                        b |> List.iter (getTypesWithMembers ms)
-                    else
-                        b |> List.iter (getTypesWithMembers parentMembers)
-            | FSIFD.MemberOrFunctionOrValue (a, b, c) -> 
-                let m = SourceMember(a, b, c)
-                match a.DeclaringEntity with
-                | Some e ->
-                    types[e].Add(m)
-                | _ ->                            
-                    let i = Id.New(a.LogicalName)
-                    recMembers.Add(a, (i, c))
-            | FSIFD.InitAction a ->
-                parentMembers.Add (InitAction a)
+        let topLevelTypes, recMembers =
+            measure "grouping" (Some filePath) (fun () ->
+                let topLevelTypes = ResizeArray<SourceMemberOrEntity>()
+                let types = Dictionary<FSharpEntity, ResizeArray<SourceMemberOrEntity>>()
+                let recMembers = Dictionary<FSMFV, Id * FSharpExpr>()
+                let rec getTypesWithMembers (parentMembers: ResizeArray<_>) d =
+                    match d with
+                    | FSIFD.Entity (a, b) ->
+                        if not a.IsFSharpAbbreviation then
+                            if a.IsInterface then
+                                let ms = ResizeArray()
+                                parentMembers.Add (SourceInterface (a, ms))
+                                try
+                                    types.Add (a, ms)
+                                with _ ->
+                                    comp.AddError(Some (CodeReader.getRange a.DeclarationLocation), SourceError "Duplicate type definition")
+                                //b |> List.iter (getTypesWithMembers ms)
+                            elif isILClass a then
+                                let ms = ResizeArray()
+                                parentMembers.Add (SourceEntity (a, ms))
+                                try
+                                    types.Add (a, ms)
+                                with _ ->
+                                    comp.AddError(Some (CodeReader.getRange a.DeclarationLocation), SourceError "Duplicate type definition")
+                                b |> List.iter (getTypesWithMembers ms)
+                            else
+                                b |> List.iter (getTypesWithMembers parentMembers)
+                    | FSIFD.MemberOrFunctionOrValue (a, b, c) ->
+                        let m = SourceMember(a, b, c)
+                        match a.DeclaringEntity with
+                        | Some e ->
+                            types[e].Add(m)
+                        | _ ->
+                            let i = Id.New(a.LogicalName)
+                            recMembers.Add(a, (i, c))
+                    | FSIFD.InitAction a ->
+                        parentMembers.Add (InitAction a)
 
-        file.Declarations |> Seq.iter (getTypesWithMembers topLevelTypes)
+                declarations |> Seq.iter (getTypesWithMembers topLevelTypes)
+                topLevelTypes, recMembers
+            )
 
-        let classAnnotations = Dictionary()
-        
-        for t in topLevelTypes do
-            match t with
-            | SourceEntity (c, m) ->
-                collectTypeAnnotations classAnnotations typeImplLookup sr rootTypeAnnot c m
-            | SourceInterface (i, m) ->
-                collectTypeAnnotations classAnnotations typeImplLookup sr rootTypeAnnot i m
-            | _ -> ()
+        let classAnnotations =
+            measure "annotations" (Some filePath) (fun () ->
+                let classAnnotations = Dictionary()
 
-        // register all proxies for signature redirection
-        for (def, annot) in classAnnotations.Values do
-            match annot.ProxyOf with
-            | Some p -> comp.AddProxy(def, p, annot.IsProxyInteral)
-            | _ -> ()
+                for t in topLevelTypes do
+                    match t with
+                    | SourceEntity (c, m) ->
+                        collectTypeAnnotations classAnnotations typeImplLookup sr rootTypeAnnot c m
+                    | SourceInterface (i, m) ->
+                        collectTypeAnnotations classAnnotations typeImplLookup sr rootTypeAnnot i m
+                    | _ -> ()
 
-        for t in topLevelTypes do
-            match t with
-            | SourceMember _ -> failwith "impossible: top level member"
-            | InitAction _ -> failwith "impossible: top level init action"
-            | SourceEntity (c, m) ->
-                transformClass sc comp argCurrying sr classAnnotations lookupTypeDefinition isInterface false recMembers c m |> Option.iter comp.AddClass
-            | SourceInterface (i, m) ->
-                let intf, isNotWSInterface = transformInterface sr classAnnotations i 
-                intf |> Option.iter comp.AddInterface
-                transformClass sc comp argCurrying sr classAnnotations lookupTypeDefinition isInterface isNotWSInterface recMembers i m |> Option.iter comp.AddClass
-            
-        let getStartupCodeClass (sc: StartupCode) =
+                // register all proxies for signature redirection
+                for (def, annot) in classAnnotations.Values do
+                    match annot.ProxyOf with
+                    | Some p -> comp.AddProxy(def, p, annot.IsProxyInteral)
+                    | _ -> ()
+                classAnnotations
+            )
 
-            let cctor = Block (List.ofSeq (Seq.append sc.RecDecls sc.Statements))
-            let members =
-                [
-                    for KeyValue(f, t) in sc.Fields -> 
-                        NotResolvedMember.Field(f, 
-                            {
-                                StrongName = None
-                                IsStatic = true
-                                IsOptional = false
-                                IsReadonly = true
-                                FieldType = t
-                                Order = 0
-                            } 
-                        )
-                    yield NotResolvedMember.StaticConstructor cctor
-                    for pos, mdef, argNames, e, bundleScope in sc.Quotations ->
-                        let nr =
-                            {
-                                Kind = N.Quotation (pos, argNames, bundleScope)
-                                StrongName = None
-                                Generics = []
-                                Macros = []
-                                Generator = None
-                                Compiled = false
-                                Pure = false
-                                FuncArgs = None
-                                Args = []
-                                Body = e
-                                Requires = []
-                                Warn = None
-                                JavaScriptOptions = WebSharper.JavaScriptOptions.None
-                            }
-                        NotResolvedMember.Method (mdef, nr)    
-                ]
-            
-            sc.TypeDefinition,
-            {
-                StrongName = None
-                Generics = []
-                BaseClass = None
-                Implements = []
-                Requires = [] //annot.Requires
-                Members = members
-                Kind = NotResolvedClassKind.Static
-                IsProxy = false
-                Macros = []
-                ForceNoPrototype = false
-                ForceAddress = false
-                Type = None
-                SourcePos =
-                    {
-                        FileName = filePath
-                        Start = 0, 0
-                        End = 0, 0
-                    }
-            }
-            
-        if sc.IsValueCreated then
-            getStartupCodeClass sc.Value |> comp.AddClass
+        measure "conversion" (Some filePath) (fun () ->
+            for t in topLevelTypes do
+                match t with
+                | SourceMember _ -> failwith "impossible: top level member"
+                | InitAction _ -> failwith "impossible: top level init action"
+                | SourceEntity (c, m) ->
+                    transformClass sc comp argCurrying sr observeRawBody classAnnotations lookupTypeDefinition isInterface false recMembers c m |> Option.iter comp.AddClass
+                | SourceInterface (i, m) ->
+                    let intf, isNotWSInterface = transformInterface sr classAnnotations i
+                    intf |> Option.iter comp.AddInterface
+                    transformClass sc comp argCurrying sr observeRawBody classAnnotations lookupTypeDefinition isInterface isNotWSInterface recMembers i m |> Option.iter comp.AddClass
+
+            let getStartupCodeClass (sc: StartupCode) =
+
+                let cctor = Block (List.ofSeq (Seq.append sc.RecDecls sc.Statements))
+                let members =
+                    [
+                        for KeyValue(f, t) in sc.Fields ->
+                            NotResolvedMember.Field(f,
+                                {
+                                    StrongName = None
+                                    IsStatic = true
+                                    IsOptional = false
+                                    IsReadonly = true
+                                    FieldType = t
+                                    Order = 0
+                                }
+                            )
+                        yield NotResolvedMember.StaticConstructor cctor
+                        for pos, mdef, argNames, e, bundleScope in sc.Quotations ->
+                            let nr =
+                                {
+                                    Kind = N.Quotation (pos, argNames, bundleScope)
+                                    StrongName = None
+                                    Generics = []
+                                    Macros = []
+                                    Generator = None
+                                    Compiled = false
+                                    Pure = false
+                                    FuncArgs = None
+                                    Args = []
+                                    Body = e
+                                    Requires = []
+                                    Warn = None
+                                    JavaScriptOptions = WebSharper.JavaScriptOptions.None
+                                }
+                            NotResolvedMember.Method (mdef, nr)
+                    ]
+
+                sc.TypeDefinition,
+                {
+                    StrongName = None
+                    Generics = []
+                    BaseClass = None
+                    Implements = []
+                    Requires = [] //annot.Requires
+                    Members = members
+                    Kind = NotResolvedClassKind.Static
+                    IsProxy = false
+                    Macros = []
+                    ForceNoPrototype = false
+                    ForceAddress = false
+                    Type = None
+                    SourcePos =
+                        {
+                            FileName = filePath
+                            Start = 0, 0
+                            End = 0, 0
+                        }
+                }
+
+            if sc.IsValueCreated then
+                getStartupCodeClass sc.Value |> comp.AddClass
+        )
+        match observer, rawBodyTimings with
+        | Some observe, Some timings ->
+            for category in [ "raw-body.static-no-observed-effects"; "raw-body.effects-or-other"; "raw-body.cache-replay"; "raw-body.cache-capture" ] do
+                match timings.TryGetValue category with
+                | true, elapsed -> observe (category + ":" + filePath) elapsed
+                | false, _ -> ()
+        | _ -> ()
     )
     
     logger.TimedStage "Parsing with FCS"
 
-    argCurrying.ResolveAll()
+    measure "argument-analysis" None (fun () -> argCurrying.ResolveAll())
 
     logger.TimedStage "Analyzing function arguments"
 
-    comp.Resolve()
+    measure "name-resolution" None (fun () -> comp.Resolve())
 
     logger.TimedStage "Resolving names"
 
     comp
+
+let transformCheckedAssemblyWithObserver logger comp assemblyName config checkedAssembly observer =
+    transformCheckedAssemblyCore logger comp assemblyName config checkedAssembly observer None
+
+let transformCheckedAssemblyWithCache logger comp assemblyName config checkedAssembly observer attempt =
+    transformCheckedAssemblyCore logger comp assemblyName config checkedAssembly observer (Some attempt)
+
+let transformCheckedAssembly logger comp assemblyName config checkedAssembly =
+    transformCheckedAssemblyWithObserver logger comp assemblyName config checkedAssembly None
+
+let transformAssembly logger comp assemblyName config (checkResults: FSharpCheckProjectResults) =
+    transformCheckedAssembly logger comp assemblyName config
+        {
+            AssemblySignature = checkResults.AssemblySignature
+            AssemblyContents = checkResults.AssemblyContents
+            ReferencedAssemblies = checkResults.ProjectContext.GetReferencedAssemblies()
+        }

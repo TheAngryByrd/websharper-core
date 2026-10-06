@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <CompilerDirectory Condition="'$(CompilerDirectory)' == ''">$(MSBuildThisFileDirectory)..\..\build\Release\FSharp\net10.0</CompilerDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+    <Reference Include="FSharp.Core" HintPath="$(CompilerDirectory)\FSharp.Core.dll" />
+    <Reference Include="FSharp.Compiler.Service" HintPath="$(CheckedFcsAssembly)" />
+    <Reference Include="WebSharper.Core" HintPath="$(CompilerDirectory)\WebSharper.Core.dll" />
+    <Reference Include="WebSharper.Core.JavaScript" HintPath="$(CompilerDirectory)\WebSharper.Core.JavaScript.dll" />
+    <Reference Include="WebSharper.Compiler" HintPath="$(CompilerDirectory)\WebSharper.Compiler.dll" />
+    <Reference Include="WebSharper.Compiler.FSharp" HintPath="$(CompilerDirectory)\WebSharper.Compiler.FSharp.dll" />
+    <None Include="$(CompilerDirectory)\*.dll" Exclude="$(CompilerDirectory)\FSharp.Compiler.Service.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CompilerDirectory)\default.win32manifest" Link="default.win32manifest" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="RequireCheckedCompiler" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(CheckedFcsAssembly)' == '' Or !Exists('$(CheckedFcsAssembly)')" Text="Set CheckedFcsAssembly to the FCS prototype assembly." />
+  </Target>
+</Project>

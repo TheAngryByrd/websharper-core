@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>WebSharper.PerTypeProbe</AssemblyName>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <CompilerDirectory>$(MSBuildThisFileDirectory)..\..\..\..\build\Release\FSharp\net10.0</CompilerDirectory>
+    <CompilerLibraryDirectory>$(MSBuildThisFileDirectory)..\..\..\..\build\Release\netstandard2.0</CompilerLibraryDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\PerTypeResources.fsi" Link="PerTypeResources.fsi" />
+    <Compile Include="..\..\PerTypeResources.fs" Link="PerTypeResources.fs" />
+    <Compile Include="Probe.fs" />
+    <Reference Include="FSharp.Core" HintPath="$(CompilerDirectory)\FSharp.Core.dll" />
+    <Reference Include="Mono.Cecil" HintPath="$(CompilerDirectory)\Mono.Cecil.dll" />
+    <Reference Include="Mono.Cecil.Pdb" HintPath="$(CompilerDirectory)\Mono.Cecil.Pdb.dll" />
+    <Reference Include="Mono.Cecil.Mdb" HintPath="$(CompilerDirectory)\Mono.Cecil.Mdb.dll" />
+    <Reference Include="WebSharper.Core" HintPath="$(CompilerLibraryDirectory)\WebSharper.Core.dll" />
+    <Reference Include="WebSharper.Core.JavaScript" HintPath="$(CompilerLibraryDirectory)\WebSharper.Core.JavaScript.dll" />
+    <Reference Include="WebSharper.Compiler" HintPath="$(CompilerLibraryDirectory)\WebSharper.Compiler.dll" />
+    <EmbeddedResource Include="fixture.js" LogicalName="fixture.js" />
+    <EmbeddedResource Include="fixture.css" LogicalName="fixture.css" />
+    <None Include="verify.mjs" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

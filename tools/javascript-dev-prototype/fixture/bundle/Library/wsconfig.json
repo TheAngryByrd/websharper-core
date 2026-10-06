@@ -1,0 +1,7 @@
+{
+  "project": "library",
+  "javascriptExport": true,
+  "dce": true,
+  "sourceMap": false,
+  "standalone": true
+}

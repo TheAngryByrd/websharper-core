@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <WebSharperProject>BundleOnly</WebSharperProject>
+    <WebSharperStandalone>true</WebSharperStandalone>
+    <WebSharperSourceMap>true</WebSharperSourceMap>
+    <WebSharperConfigFile>$(MSBuildProjectDirectory)/wsconfig.json</WebSharperConfigFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="App.fs" Condition="'$(FixtureExportOnly)' != 'true'" />
+    <Compile Include="ExportOnly.fs" Condition="'$(FixtureExportOnly)' == 'true'" />
+    <ProjectReference Include="../Library/PerTypeLibrary.fsproj" />
+    <ProjectReference Include="../ResourceSupport/ResourceSupport.fsproj" />
+    <PackageReference Include="WebSharper.FSharp" Version="[10.1.6.676]" />
+  </ItemGroup>
+</Project>

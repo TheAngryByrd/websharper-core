@@ -38,7 +38,13 @@ type VarKind =
     | ByRefArg
     | ThisArg
     | InlineVar of (FSharpMemberOrFunctionOrValue * FSharpExpr)
-         
+
+[<RequireQualifiedAccess>]
+type BodyConversionEffect =
+    | CustomTypeLookup
+    | VariableLookupMiss
+    | Diagnostic
+
 let rec getOrigDef (td: FSharpEntity) =
     if td.IsFSharpAbbreviation then getOrigDef td.AbbreviatedType.TypeDefinition else td 
 
@@ -343,6 +349,8 @@ let getQualifiedName (typ: FSharpEntity) =
 
 type SymbolReader(comp : WebSharper.Compiler.Compilation) as self =
 
+    let mutable bodyEffectObserver: (BodyConversionEffect -> unit) option = None
+
     let readSimpleName (a: FSharpAssembly) typeFullName =
         if Option.isNone a.FileName then // currently compiled assembly
             comp.AssemblyName
@@ -361,6 +369,17 @@ type SymbolReader(comp : WebSharper.Compiler.Compilation) as self =
             override this.GetTypeDef o = (self.ReadType Map.empty (o :?> FSharpType) : Type).TypeDefinition
             override this.GetAttributeRedirections attr = attr.AttributeType.Attributes |> Array.ofSeq
         }
+
+    member _.ObserveBodyEffects(observer, action) =
+        let previous = bodyEffectObserver
+        bodyEffectObserver <- Some observer
+        try action()
+        finally bodyEffectObserver <- previous
+
+    member internal _.ReportBodyEffect(effect) =
+        match bodyEffectObserver with
+        | Some observe -> observe effect
+        | None -> ()
 
     member this.ResolveAnonRecord (d: FSharpAnonRecordTypeDetails) =
         let asmName = readSimpleName d.Assembly d.CompiledName
@@ -441,6 +460,7 @@ type SymbolReader(comp : WebSharper.Compiler.Compilation) as self =
         elif t.IsAnonRecordType then
             let d = t.AnonRecordTypeDetails
             let def = this.ResolveAnonRecord(d)
+            this.ReportBodyEffect BodyConversionEffect.CustomTypeLookup
             if not (comp.HasCustomTypeInfo def) then
                 let info =
                     d.SortedFieldNames
@@ -569,7 +589,8 @@ type SymbolReader(comp : WebSharper.Compiler.Compilation) as self =
     member this.ReadAndRegisterTypeDefinition (comp: Compilation) (td: FSharpEntity) =
         let res = this.ReadTypeDefinition td
 
-        if td.IsDelegate then 
+        if td.IsDelegate then
+            this.ReportBodyEffect BodyConversionEffect.CustomTypeLookup
             if not (comp.HasCustomTypeInfo res) then
                 let tparams = 
                     td.GenericParameters
@@ -646,6 +667,7 @@ type Environment =
         match this.ScopeIds |> List.tryPick isMatch with
         | Some var -> var
         | None ->
+            this.SymbolReader.ReportBodyEffect BodyConversionEffect.VariableLookupMiss
             match this.FreeVars |> Seq.tryPick isMatch with
             | Some var -> var
             | None ->
@@ -1398,6 +1420,7 @@ let rec transformExpression (env: Environment) (expr: FSharpExpr) =
             match e with
             | ParseError m -> m
             | _ -> "Error while reading F# code: " + e.Message + " " + e.StackTrace
+        env.SymbolReader.ReportBodyEffect BodyConversionEffect.Diagnostic
         env.Compilation.AddError(Some (getSourcePos expr), WebSharper.Compiler.SourceError msg)
         errorPlaceholder        
     |> withSourcePos expr

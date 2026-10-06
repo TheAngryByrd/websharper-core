@@ -1,0 +1,6 @@
+{
+  "project": "bundleonly",
+  "dce": true,
+  "sourceMap": false,
+  "standalone": true
+}

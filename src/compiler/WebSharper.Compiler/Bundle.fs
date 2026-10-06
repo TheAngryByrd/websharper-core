@@ -66,16 +66,24 @@ module Bundling =
             Sources: Lazy<list<string * string>>
         }
 
+    type ResourceOverlay =
+        {
+            Sources: (string * string)[]
+            ExtraBundleScripts: Map<string, string>
+        }
+
     type private BundleOptions =
         {
             Config: WsConfig
             RefAssemblies: list<Assembly>
+            ResourceOverlays: Map<string, ResourceOverlay>
             RefMetas: list<M.Info>
             CurrentMeta: M.Info
             GetAllDeps: Graph -> list<M.Node>
             Sources: seq<string * string>
             EntryPoint: option<Statement>
             EntryPointStyle: JavaScriptPackager.EntryPointStyle
+            IncludeCompiledJavaScript: bool
             IsExtraBundle: bool
             AddError : option<SourcePos> -> string -> unit
         }
@@ -94,10 +102,15 @@ module Bundling =
 
         let allSources = 
             if sourceMap then
-                o.RefAssemblies |> Seq.collect (fun a ->
-                    a.GetSources() |> Seq.map (fun s -> s.EmbeddedFileName.Replace(EMBEDDED_SOURCES, ""), s.Content)
-                )  
-                |> Seq.append o.Sources
+                seq {
+                    yield! o.Sources
+                    for assembly in o.RefAssemblies do
+                        if not (o.ResourceOverlays.ContainsKey assembly.Name) then
+                            for source in assembly.GetSources() do
+                                yield source.EmbeddedFileName.Replace(EMBEDDED_SOURCES, ""), source.Content
+                    for KeyValue(_, overlay) in o.ResourceOverlays do
+                        yield! overlay.Sources
+                }
                 |> Array.ofSeq 
             else [||]
 
@@ -118,8 +131,9 @@ module Bundling =
 
         let nodes = o.GetAllDeps graph
 
-        let pkg =   
-            let meta = 
+        let pkg =
+          if not o.IncludeCompiledJavaScript then [] else
+            let meta =
                 o.RefMetas |> Seq.map refreshAllIds
                 |> Seq.append (Seq.singleton o.CurrentMeta)
                 |> M.Info.UnionWithoutDependencies
@@ -314,7 +328,7 @@ module Bundling =
     let private (==) s1 s2 =
         System.String.Equals(s1, s2, System.StringComparison.OrdinalIgnoreCase)
 
-    let AddExtraBundles config (logger: LoggerBase) refMetas (currentMeta: M.Info) (refAssemblies: list<Assembly>) (comp: Compilation) (assem: Choice<string, Assembly>) =
+    let AddExtraBundlesWithResourceOverlays resourceOverlays config (logger: LoggerBase) refMetas (currentMeta: M.Info) (refAssemblies: list<Assembly>) (comp: Compilation) (assem: Choice<string, Assembly>) =
         let config =
             { config with
                 SourceMap = false // TODO make SourceMap work with this
@@ -354,8 +368,10 @@ module Bundling =
                     GetAllDeps = FrontEnd.GetDepsFromJSExports jsExports bundle.Node
                     EntryPoint = Some bundle.EntryPoint
                     EntryPointStyle = JavaScriptPackager.EntryPointStyle.WorkerBundle
+                    IncludeCompiledJavaScript = true
                     Sources = []
                     RefAssemblies = refAssemblies
+                    ResourceOverlays = resourceOverlays
                     IsExtraBundle = true
                     AddError = fun pos msg -> comp.AddError(pos, SourceError msg)
                 }
@@ -377,6 +393,9 @@ module Bundling =
                         addWebResourceAttribute name
                     )
         ]
+
+    let AddExtraBundles config logger refMetas currentMeta refAssemblies comp assem =
+        AddExtraBundlesWithResourceOverlays Map.empty config logger refMetas currentMeta refAssemblies comp assem
 
     let WriteBundle (config: WsConfig) (bundle: Bundle) =
         let fileName = Path.GetFileNameWithoutExtension config.AssemblyFile
@@ -434,7 +453,7 @@ module Bundling =
             | p ->
                 failwithf "Bunlding called for unexpected project type: %s. Use with \"Bundle\" or \"BundleOnly\"." (p |> Option.map string |> Option.defaultValue "None")
 
-    let Bundle (config: WsConfig) (logger: LoggerBase) (refMetas: M.Info list) (currentMeta: M.Info) (comp: Compilation) sources (refAssemblies: Assembly list) (currentExtraBundles: list<string * Content>) =
+    let BundleWithResourceOverlays resourceOverlays (config: WsConfig) (logger: LoggerBase) (refMetas: M.Info list) (currentMeta: M.Info) (comp: Compilation) sources (refAssemblies: Assembly list) (currentExtraBundles: list<string * Content>) =
         let entryPointStyle =
             if List.isEmpty comp.JavaScriptExports
             then JavaScriptPackager.EntryPointStyle.RequiredEntryPoint
@@ -448,8 +467,10 @@ module Bundling =
                 GetAllDeps = FrontEnd.GetDepsFromJSExports comp.JavaScriptExports M.EntryPointNode 
                 EntryPoint = comp.EntryPoint
                 EntryPointStyle = entryPointStyle
+                IncludeCompiledJavaScript = true
                 Sources = sources
                 RefAssemblies = refAssemblies
+                ResourceOverlays = resourceOverlays
                 IsExtraBundle = false
                 AddError = fun pos msg -> comp.AddError(pos, SourceError msg)
             }
@@ -462,11 +483,22 @@ module Bundling =
                     if b.AssemblyName = comp.AssemblyName then
                         b.AssemblyName, currentExtraBundles |> List.map (fun (name, content) -> name, content.Text)
                     else
-                        let asm = refAssemblies |> List.find (fun asm -> asm.Name = b.AssemblyName)
-                        let scripts = asm.GetScripts WebSharper.Core.JavaScript.Output.JavaScript
-                        let findScript name = 
-                            name, (scripts |> Seq.find (fun s -> s.FileName = name || s.FileName = name + "x")).Content
-                        asm.Name, [findScript ("../workers/" + b.FileName)]
+                        let name = "../workers/" + b.FileName
+                        let overlayScript =
+                            resourceOverlays
+                            |> Map.tryFind b.AssemblyName
+                            |> Option.bind (fun overlay ->
+                                [ name; name + "x" ]
+                                |> List.tryPick (fun fileName -> Map.tryFind fileName overlay.ExtraBundleScripts))
+                        let content =
+                            match overlayScript with
+                            | Some content -> content
+                            | None ->
+                                let asm = refAssemblies |> List.find (fun asm -> asm.Name = b.AssemblyName)
+                                asm.GetScripts WebSharper.Core.JavaScript.Output.JavaScript
+                                |> Seq.find (fun script -> script.FileName = name || script.FileName = name + "x")
+                                |> fun script -> script.Content
+                        b.AssemblyName, [name, content]
                 )
                 |> Seq.append (
                     refAssemblies
@@ -489,3 +521,23 @@ module Bundling =
                     System.IO.File.WriteAllText(path, content)
         | None -> ()
 
+    let CreateResourceBootstrapWithResourceOverlays resourceOverlays (config: WsConfig) (logger: LoggerBase) refMetas currentMeta (comp: Compilation) refAssemblies =
+        CreateBundle
+            {
+                Config = { config with SourceMap = false }
+                RefAssemblies = refAssemblies
+                ResourceOverlays = resourceOverlays
+                RefMetas = refMetas
+                CurrentMeta = currentMeta
+                GetAllDeps = FrontEnd.GetDepsFromJSExports comp.JavaScriptExports M.EntryPointNode
+                Sources = Seq.empty
+                EntryPoint = None
+                EntryPointStyle = JavaScriptPackager.EntryPointStyle.OptionalEntryPoint
+                IncludeCompiledJavaScript = false
+                IsExtraBundle = false
+                AddError = fun pos msg -> comp.AddError(pos, SourceError msg)
+            }
+            logger
+
+    let Bundle config logger refMetas currentMeta comp sources refAssemblies currentExtraBundles =
+        BundleWithResourceOverlays Map.empty config logger refMetas currentMeta comp sources refAssemblies currentExtraBundles

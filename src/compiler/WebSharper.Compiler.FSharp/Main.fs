@@ -40,7 +40,37 @@ type WebSharperFSharpCompiler(?checker) =
     member val UseVerifier = true with get, set
     member val WarnSettings = WarnSettings.Default with get, set
 
-    member this.Compile (prevMeta : System.Threading.Tasks.Task<option<M.Info>>, argv: string[], config: WsConfig, assemblyName, ?logger: LoggerBase) = 
+    member this.CompileCheckedAssembly (refMeta, assemblyName, checkedAssembly: ProjectReader.CheckedAssembly, config: WsConfig, ?logger: LoggerBase, ?verifyRPCs: bool) =
+        let logger = logger |> Option.defaultWith (fun () -> upcast EmptyLogger())
+        let comp =
+            ProjectReader.transformCheckedAssembly
+                logger
+                (WebSharper.Compiler.Compilation(refMeta, this.UseGraphs, SingleNoJSErrors = config.SingleNoJSErrors))
+                assemblyName
+                config
+                checkedAssembly
+
+        WebSharper.Compiler.Translator.DotNetToJavaScript.CompileFull comp
+
+        if defaultArg verifyRPCs this.UseVerifier then
+            comp.VerifyRPCs()
+
+        logger.TimedStage "WebSharper translation"
+        comp
+
+    member this.CompileCheckedAssemblyWithCache (refMeta, assemblyName, checkedAssembly: ProjectReader.CheckedAssembly, config: WsConfig, attempt: RawBodyCache.Attempt, ?logger: LoggerBase, ?verifyRPCs: bool, ?observer: (string -> System.TimeSpan -> unit)) =
+        let logger = logger |> Option.defaultWith (fun () -> upcast EmptyLogger())
+        let comp =
+            ProjectReader.transformCheckedAssemblyWithCache
+                logger
+                (WebSharper.Compiler.Compilation(refMeta, this.UseGraphs, SingleNoJSErrors = config.SingleNoJSErrors))
+                assemblyName config checkedAssembly observer attempt
+        WebSharper.Compiler.Translator.DotNetToJavaScript.CompileFull comp
+        if defaultArg verifyRPCs this.UseVerifier then comp.VerifyRPCs()
+        logger.TimedStage "WebSharper translation"
+        comp
+
+    member this.Compile (prevMeta : System.Threading.Tasks.Task<option<M.Info>>, argv: string[], config: WsConfig, assemblyName, ?logger: LoggerBase) =
         let path = config.ProjectFile
         let logger = logger |> Option.defaultWith (fun () -> upcast EmptyLogger())
         

@@ -8,9 +8,12 @@
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="AssemblyVisibility.fs" />
     <Compile Include="CodeReader.fs" />
     <Compile Include="ArgCurrying.fs" />
     <Compile Include="TailCalls.fs" />
+    <Compile Include="RawBodyCache.fsi" />
+    <Compile Include="RawBodyCache.fs" />
     <Compile Include="ProjectReader.fs" />
     <Compile Include="ErrorPrinting.fs" />
     <Compile Include="Main.fs" />

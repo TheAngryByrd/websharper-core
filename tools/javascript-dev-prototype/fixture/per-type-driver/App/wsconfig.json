@@ -1,0 +1,8 @@
+{
+  "project": "bundleonly",
+  "javascriptExport": true,
+  "dce": true,
+  "sourceMap": true,
+  "scriptBaseUrl": "/prototype/scripts/",
+  "standalone": true
+}

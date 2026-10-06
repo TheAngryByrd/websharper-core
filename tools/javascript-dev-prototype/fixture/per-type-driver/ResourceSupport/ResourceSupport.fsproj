@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <WebSharperProject>Library</WebSharperProject>
+    <WebSharperStandalone>true</WebSharperStandalone>
+    <WebSharperSourceMap>false</WebSharperSourceMap>
+    <WebSharperConfigFile>$(MSBuildProjectDirectory)/wsconfig.json</WebSharperConfigFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Resources.fs" />
+    <PackageReference Include="WebSharper.FSharp" Version="[10.1.6.676]" />
+  </ItemGroup>
+</Project>

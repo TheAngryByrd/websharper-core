@@ -32,6 +32,24 @@ open WebSharper.Compiler.FrontEnd
 module C = WebSharper.Compiler.Commands
 open WebSharper.Compiler.FSharp.ErrorPrinting
 open FSharp.Compiler.CodeAnalysis
+open FSharp.Compiler.Diagnostics
+
+type CheckedAssemblyCompiler =
+    FSharpChecker -> string[] -> (ProjectReader.CheckedAssembly -> unit) -> Async<FSharpDiagnostic[] * exn option>
+
+type private CheckedAssemblyTranslation =
+    | AwaitingCheckedAssembly
+    | ReferenceMetadataFailed
+    | CheckedAssemblyTranslated of Compilation
+
+let private detachCheckedAssembly (comp: Compilation) =
+    let unavailable name =
+        invalidOp (sprintf "F# checked-state lookup '%s' is unavailable after the compilation callback." name)
+    comp.CustomTypesReflector <- fun _ -> unavailable "CustomTypesReflector"
+    comp.LookupTypeAttributes <- fun _ -> unavailable "LookupTypeAttributes"
+    comp.LookupFieldAttributes <- fun _ _ -> unavailable "LookupFieldAttributes"
+    comp.LookupMethodAttributes <- fun _ _ -> unavailable "LookupMethodAttributes"
+    comp.LookupConstructorAttributes <- fun _ _ -> unavailable "LookupConstructorAttributes"
 
 let clearOutput config logger =
     try
@@ -248,7 +266,7 @@ let RunFSharpSourceGeneration (logger: LoggerBase) (config : WsConfig) =
     else
         config
 
-let Compile (config : WsConfig) (warnSettings: WarnSettings) (logger: LoggerBase) (checkerFactory: unit -> FSharpChecker) (tryGetMetadata: Assembly -> Result<WebSharper.Core.Metadata.Info, string> option) =    
+let private compile (checkedAssemblyCompiler: CheckedAssemblyCompiler option) (config : WsConfig) (warnSettings: WarnSettings) (logger: LoggerBase) (checkerFactory: unit -> FSharpChecker) (tryGetMetadata: Assembly -> Result<WebSharper.Core.Metadata.Info, string> option) =
     logger.ProjectFile <- config.ProjectFile
     logger.TimingLogPath <- defaultArg config.TimingLog ""
     config.ArgWarnings |> List.iter (PrintGlobalWarning warnSettings logger)
@@ -308,17 +326,103 @@ let Compile (config : WsConfig) (warnSettings: WarnSettings) (logger: LoggerBase
         else
             Array.append ca [|"--define:JAVASCRIPT"|]
 
-    let exitCode = 
+    let clrCompilerArgs =
+        if config.ProjectType = Some Proxy then jsCompilerArgs else config.CompilerArgs
+
+    let checkedAssemblyCompiler =
+        let ordinaryProject =
+            match config.ProjectType with
+            | Some (WIG | BundleOnly | Proxy) -> false
+            | None | Some (Bundle | Website | Html | Service) -> true
+        checkedAssemblyCompiler
+        |> Option.filter (fun _ ->
+            ordinaryProject
+            && thisName <> "WebSharper.StdLib"
+            && clrCompilerArgs = jsCompilerArgs)
+
+    let translationContext =
+        lazy
+            let aR = createAssemblyResolver config true
+            let loader = Loader.Create aR logger.Error
+            let refs = [ for r in config.References -> loader.LoadFile(r, false) ]
+            let wsRefsMeta =
+                System.Threading.Tasks.Task.Run(fun () ->
+                    let mutable refError = false
+                    let wsRefs, metas =
+                        refs |> List.choose (fun r ->
+                            match tryGetMetadata r with
+                            | None -> None
+                            | Some (Ok m) -> Some (r, m)
+                            | Some (Error e) ->
+                                refError <- true
+                                PrintGlobalError logger e
+                                None
+                        ) |> List.unzip
+                    if refError then None
+                    elif List.isEmpty metas then Some ([], [], WebSharper.Core.Metadata.Info.Empty)
+                    else
+                        try
+                            Some (
+                                wsRefs, metas, WebSharper.Core.Metadata.Info.UnionWithoutDependencies metas
+                            )
+                        with e ->
+                            refError <- true
+                            PrintGlobalError logger (sprintf "Error merging WebSharper metadata: %A" e)
+                            None
+                )
+            let refMeta =
+                wsRefsMeta.ContinueWith(fun (t: System.Threading.Tasks.Task<_>) ->
+                    match t.Result with
+                    | Some (_, _, m) -> Some m
+                    | _ -> None
+                )
+            let compiler = WebSharper.Compiler.FSharp.WebSharperFSharpCompiler(checker)
+            compiler.WarnSettings <- warnSettings
+            aR, loader, refs, wsRefsMeta, refMeta, compiler
+
+    let mutable checkedTranslation = AwaitingCheckedAssembly
+
+    let translateCheckedAssembly checkedAssembly =
+        match checkedTranslation with
+        | ReferenceMetadataFailed
+        | CheckedAssemblyTranslated _ ->
+            invalidOp "The checked-assembly compiler invoked its callback more than once."
+        | AwaitingCheckedAssembly ->
+            let aR, _, _, _, refMeta, compiler = translationContext.Value
+            match refMeta.Result with
+            | None -> checkedTranslation <- ReferenceMetadataFailed
+            | Some metadata ->
+                logger.TimedStage "Waiting on merged metadata"
+                let comp =
+                    aR.Wrap <| fun () ->
+                        compiler.CompileCheckedAssembly(metadata, thisName, checkedAssembly, config, logger, verifyRPCs = false)
+                detachCheckedAssembly comp
+                checkedTranslation <- CheckedAssemblyTranslated comp
+
+    let exitCode =
         if isBundleOnly then
             MakeDummyDll config.AssemblyFile thisName
             0
         else
-            let errors, exnOpt = 
-                checker.Compile(if config.ProjectType = Some Proxy then jsCompilerArgs else config.CompilerArgs) |> Async.RunSynchronously
-    
+            let errors, exnOpt =
+                match checkedAssemblyCompiler with
+                | Some compileChecked -> compileChecked checker clrCompilerArgs translateCheckedAssembly
+                | None -> checker.Compile clrCompilerArgs
+                |> Async.RunSynchronously
+
             PrintFSharpErrors warnSettings logger errors
-    
-            if Option.isNone exnOpt then 
+
+            let hasFSharpErrors =
+                errors |> Array.exists (fun error -> error.Severity = FSharpDiagnosticSeverity.Error)
+
+            match checkedAssemblyCompiler, exnOpt with
+            | Some _, Some error when not hasFSharpErrors -> PrintGlobalError logger error.Message
+            | _ -> ()
+
+            let checkedCompilationFailed =
+                Option.isSome checkedAssemblyCompiler && hasFSharpErrors
+
+            if Option.isNone exnOpt && not checkedCompilationFailed then
                 if not (File.Exists config.AssemblyFile) then
                     argError "Output assembly not found"
 
@@ -371,48 +475,23 @@ let Compile (config : WsConfig) (warnSettings: WarnSettings) (logger: LoggerBase
         exitCode
     else
     
-    let aR = createAssemblyResolver config true
-    let loader = Loader.Create aR logger.Error
-    let refs = [ for r in config.References -> loader.LoadFile(r, false) ]
-    let wsRefsMeta =
-        System.Threading.Tasks.Task.Run(fun () ->
-            let mutable refError = false
-            let wsRefs, metas = 
-                refs |> List.choose (fun r -> 
-                    match tryGetMetadata r with
-                    | None -> None
-                    | Some (Ok m) -> Some (r, m)
-                    | Some (Error e) ->
-                        refError <- true
-                        PrintGlobalError logger e
-                        None
-                ) |> List.unzip
-            if refError then None
-            elif List.isEmpty metas then Some ([], [], WebSharper.Core.Metadata.Info.Empty) 
-            else
-                try
-                    Some (
-                        wsRefs, metas, WebSharper.Core.Metadata.Info.UnionWithoutDependencies metas
-                    )
-                with e ->
-                    refError <- true
-                    PrintGlobalError logger (sprintf "Error merging WebSharper metadata: %A" e)
-                    None
-        )
-    
-    let refMeta = 
-        wsRefsMeta.ContinueWith(fun (t: System.Threading.Tasks.Task<_>) -> 
-            match t.Result with 
-            | Some (_, _, m) -> Some m 
-            | _ -> None
-        )
-
-    let compiler = WebSharper.Compiler.FSharp.WebSharperFSharpCompiler(checker)
-    compiler.WarnSettings <- warnSettings
+    let aR, loader, refs, wsRefsMeta, refMeta, compiler = translationContext.Value
 
     let comp =
-        aR.Wrap <| fun () ->
-            compiler.Compile(refMeta, jsCompilerArgs, config, thisName, logger)
+        match checkedAssemblyCompiler with
+        | None ->
+            aR.Wrap <| fun () ->
+                compiler.Compile(refMeta, jsCompilerArgs, config, thisName, logger)
+        | Some _ ->
+            match checkedTranslation with
+            | AwaitingCheckedAssembly ->
+                PrintGlobalError logger "The checked-assembly compiler returned without invoking its callback."
+                None
+            | ReferenceMetadataFailed -> None
+            | CheckedAssemblyTranslated comp ->
+                if compiler.UseVerifier then
+                    aR.Wrap <| fun () -> comp.VerifyRPCs()
+                Some comp
 
     let exitCode =
         match comp with
@@ -624,6 +703,12 @@ let Compile (config : WsConfig) (warnSettings: WarnSettings) (logger: LoggerBase
     fullTime logger
     exitCode
 
+let Compile config warnSettings logger checkerFactory tryGetMetadata =
+    compile None config warnSettings logger checkerFactory tryGetMetadata
+
+let CompileWithCheckedAssembly checkedAssemblyCompiler config warnSettings logger checkerFactory tryGetMetadata =
+    compile (Some checkedAssemblyCompiler) config warnSettings logger checkerFactory tryGetMetadata
+
 type ParseOptionsResult =
     | HelpOrCommand of int
     | ParsedOptions of WsConfig * WarnSettings
@@ -731,19 +816,22 @@ let ParseOptions (argv: string[]) (logger: LoggerBase) =
 
     ParsedOptions (!wsArgs, !warn)
 
-let CompileOnWorker config warnSettings logger checkerFactory tryGetMetadata = 
-    let tcs = Tasks.TaskCompletionSource()
-    let compile() = 
-        try 
-            tcs.SetResult (Compile config warnSettings logger checkerFactory tryGetMetadata)
+let private runOnWorker (compile: unit -> int) =
+    let tcs = Tasks.TaskCompletionSource<int>()
+    let work() =
+        try
+            tcs.SetResult (compile())
         with e ->
             tcs.SetException e
-    let workerThread = new Thread(compile, 16 * 1024 * 1024)
+    let workerThread = new Thread(work, 16 * 1024 * 1024)
     workerThread.Start()
     try 
         tcs.Task.Result    
     with :? AggregateException as e ->
         raise e.InnerException
+
+let CompileOnWorker config warnSettings logger checkerFactory tryGetMetadata =
+    runOnWorker (fun () -> Compile config warnSettings logger checkerFactory tryGetMetadata)
 
 let StandAloneCompile config warnSettings logger checkerFactory tryGetMetadata = 
 #if DEBUG
@@ -755,6 +843,18 @@ let StandAloneCompile config warnSettings logger checkerFactory tryGetMetadata =
         let exitCode = 
             CompileOnWorker config warnSettings logger checkerFactory tryGetMetadata
         exitCode            
+    with _ ->
+        clearOutput config logger
+        reraise()
+#endif
+
+let StandAloneCompileWithCheckedAssembly checkedAssemblyCompiler config warnSettings logger checkerFactory tryGetMetadata =
+#if DEBUG
+    CompileWithCheckedAssembly checkedAssemblyCompiler config warnSettings logger checkerFactory tryGetMetadata
+#else
+    try
+        runOnWorker (fun () ->
+            CompileWithCheckedAssembly checkedAssemblyCompiler config warnSettings logger checkerFactory tryGetMetadata)
     with _ ->
         clearOutput config logger
         reraise()

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <WebSharperProject>Library</WebSharperProject>
+    <WebSharperStandalone>true</WebSharperStandalone>
+    <WebSharperSourceMap>true</WebSharperSourceMap>
+    <WebSharperConfigFile>$(MSBuildProjectDirectory)/wsconfig.json</WebSharperConfigFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Prefix.fs" />
+    <Compile Include="Client.fsi" Condition="'$(FixtureWithSignature)' == 'true'" />
+    <Compile Include="Client.fs" />
+    <Compile Include="SourceEntry.fs" Condition="'$(FixtureSourceEntry)' == 'true'" />
+    <PackageReference Include="WebSharper.FSharp" Version="[10.1.6.676]" />
+  </ItemGroup>
+</Project>

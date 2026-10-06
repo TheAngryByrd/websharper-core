@@ -1,0 +1,25 @@
+<Project>
+  <PropertyGroup>
+    <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj\SourceSnapshotProbe\</BaseIntermediateOutputPath>
+    <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin\SourceSnapshotProbe\</BaseOutputPath>
+  </PropertyGroup>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <CompilerDirectory Condition="'$(CompilerDirectory)' == ''">$(MSBuildThisFileDirectory)..\..\..\build\Release\FSharp\net10.0</CompilerDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SourceSnapshotProbe.fs" />
+    <ProjectReference Include="..\JavaScriptDevPrototype.fsproj" />
+    <Reference Include="FSharp.Core" HintPath="$(CompilerDirectory)\FSharp.Core.dll" />
+    <Reference Include="FSharp.Compiler.Service" HintPath="$(CompilerDirectory)\FSharp.Compiler.Service.dll" />
+    <Reference Include="WebSharper.Compiler" HintPath="$(CompilerDirectory)\WebSharper.Compiler.dll" />
+    <Reference Include="WebSharper.Compiler.FSharp" HintPath="$(CompilerDirectory)\WebSharper.Compiler.FSharp.dll" />
+    <Reference Include="WebSharper.Core" HintPath="$(CompilerDirectory)\WebSharper.Core.dll" />
+    <Reference Include="WebSharper.Core.JavaScript" HintPath="$(CompilerDirectory)\WebSharper.Core.JavaScript.dll" />
+    <None Include="$(CompilerDirectory)\*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>
